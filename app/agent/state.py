@@ -1,5 +1,5 @@
 #create Interface like state
-from typing import TypedDict, Optional, Dict, Any
+from typing import TypedDict, Optional
 from pydantic import BaseModel
 from enum import Enum
 
@@ -8,7 +8,7 @@ class Intent(str, Enum):
     MOVIE_INFO = "MOVIE_INFO",
     ACTOR_INFO = "ACTOR_INFO"
     ANALYSIS = "ANALYSIS"
-    SIMILAR = "SIMILAR"
+    RECOMMENDATION = "RECOMMENDATION"
 
 class RouterOutput(BaseModel):
     intent : Intent

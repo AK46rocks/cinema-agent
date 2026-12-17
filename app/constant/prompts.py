@@ -108,5 +108,3 @@ def fetch() -> str:
         "local_data": "Skipped local archive layer for trending data lookup.",
         "live_data": live_data
     }
-
-fetch()

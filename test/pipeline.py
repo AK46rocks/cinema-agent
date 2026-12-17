@@ -5,7 +5,7 @@ from google.genai import types
 from app.core.config import settings
 from datetime import datetime
 
-chroma_client = chromadb.PersistentClient()
+chroma_client = chromadb.PersistentClient(path="./chroma_db_store")
 collection = chroma_client.get_collection('movie_collection')
 
 llm_client = genai.Client(api_key=settings.GEMINI_API_KEY)

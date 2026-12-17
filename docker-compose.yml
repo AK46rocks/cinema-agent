@@ -1,0 +1,17 @@
+
+services:
+  cinemaverse_backend:
+    build: .
+    container_name: cinemaverse_api
+    ports:
+      - "8000:8000"
+    # Mount a volume so your persistent ChromaDB collections are saved on the host machine 
+    # and don't wipe out every time you restart the container!
+    volumes:
+      - ./chroma_db_store:/app/chroma_db_store
+    # Load your production secrets safely from a local .env file
+    env_file:
+      - .env
+    environment:
+      - DOMAIN_URL=http://localhost:8000
+    restart: always
