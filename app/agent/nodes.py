@@ -159,19 +159,35 @@ def fetch_recommendation_node(state: AgentState) -> dict:
     }
 
 def final_compute_node(state: AgentState) -> str:
-    final_prompt = f"""
-    You are an expert movie guide. Answer the user's question using ONLY the movie context provided below. 
-    If the answer cannot be found in the context, politely state that you don't know based on the provided dataset.
-    
-    LOCAL ARCHIVE:
-    # {state.get('local_data')}
-    
-    # LIVE DATA ATTAINED:
-    # {state.get('live_data')}
-    
-    # USER QUERY: {state.get('user_query')}
+    # Tell the model what the live data actually is. TMDB results carry no hint of the
+    # filters the router applied (network, genre, language...), so without this the model
+    # cannot tell that the list already answers "trending on Netflix" and refuses.
+    request_context = (
+        f"Detected intent: {state.get('intent')}; media type: {state.get('media_type')}; "
+        f"subject: {state.get('extracted_argument')}; "
+        f"TMDB filters applied: {state.get('discover_params')}."
+    )
 
-    CRITICAL: If user query is not related to flim/tv show content related, politely refuse to answer and tell you are a Cinema Agent.
+    final_prompt = f"""
+    You are an expert movie guide. Answer the user's question using ONLY the movie context provided below.
+    If the answer cannot be found in the context, politely state that you don't know based on the provided dataset.
+
+    HOW THE DATA WAS FETCHED:
+    {request_context}
+    The LIVE DATA below was fetched from TMDB using exactly these filters, sorted as requested, so treat it as
+    the direct answer to the user's request (TMDB network id 213 = Netflix, 1024 = Amazon Prime Video;
+    popularity.desc = currently trending/popular). Do not say the list is unrelated just because
+    the entries themselves do not mention the filter.
+
+    LOCAL ARCHIVE:
+    {state.get('local_data')}
+
+    LIVE DATA ATTAINED:
+    {state.get('live_data')}
+
+    USER QUERY: {state.get('user_query')}
+
+    CRITICAL: If user query is not related to film/tv show content, politely refuse to answer and tell you are a Cinema Agent.
     """
 
     system_instruction = "If the data contains duplicate titles, merge them into a single, comprehensive entry."
