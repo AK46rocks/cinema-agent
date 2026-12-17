@@ -25,5 +25,6 @@ class AgentState(TypedDict):
     local_data: Optional[str]
     live_data: Optional[str]
     final_response: Optional[str]
+    items: Optional[list]   # structured cards for the UI: id, media_type, title, year, overview, poster
 
 

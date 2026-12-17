@@ -1,10 +1,11 @@
 import chromadb
 import httpx
 import json
+from datetime import date, timedelta
 from google import genai
 from google.genai import types
 from app.core.config import settings
-from app.agent.state import RouterOutput, AgentState
+from app.agent.state import RouterOutput, AgentState, Intent
 from app.constant.prompts import llm_instruction
 
 chroma_client = chromadb.PersistentClient(path="./chroma_db_store")
@@ -79,28 +80,59 @@ def fetch_analysis_node(state: AgentState) -> str:
         "live_data": "Bypassed live APIs for internal analytical processing."
     }
 
-async def fetch_trending_movies_node(state: AgentState) -> str:
+def _recency_tiers(media_type: str, payload: dict) -> list[dict]:
+    """Param sets to try, freshest first, for "trending / popular right now" requests.
+
+    TMDB's popularity sort alone surfaces evergreen titles (Sesame Street, WWE Raw...), so for
+    popularity-sorted requests we also constrain by date. Requests that sort by votes (all-time /
+    top-rated) or already carry their own date filter are left untouched.
+    """
+    sort_by = str(payload.get("sort_by", "popularity.desc"))
+    if not sort_by.startswith("popularity") or any("date" in key for key in payload):
+        return [payload]
+
+    today = date.today()
+    ago = lambda days: (today - timedelta(days=days)).isoformat()
+
+    if media_type == "movie":
+        window = lambda days: {**payload, "primary_release_date.gte": ago(days),
+                               "primary_release_date.lte": today.isoformat()}
+        return [window(120), window(365), payload]
+
+    airing = lambda days: {**payload, "air_date.gte": ago(days), "air_date.lte": today.isoformat()}
+    # 1) new shows with episodes this month, 2) any show with episodes this quarter, 3) no date filter
+    return [{**airing(30), "first_air_date.gte": ago(730)}, airing(90), payload]
+
+
+async def fetch_trending_movies_node(state: AgentState) -> dict:
     print("🔥 [Node: Trending Worker] Fetching live hot charts from TMDB...")
 
-    #Get payload
     media_type = state.get("media_type", "movie")
-    payload = state.get("discover_params", {"sort_by":"popularity.desc"})
+    payload = state.get("discover_params") or {"sort_by": "popularity.desc"}
 
-    live_data = "Fetch data from live APIs"
+    live_data, items = "No trending data returned.", []
     async with httpx.AsyncClient() as client:
-        try:
-            response = await client.get(f'{DOMAIN_URL}/trending/{media_type}', params=payload,timeout=30.0)
-            
-            if response.status_code == 200:
-                live_data = response.json().get("data", "No data field returned.")
-            else:
-                live_data = f"Backend endpoint returned status code: {response.status_code}"
-        except Exception as e:
-            live_data = f"Failed to get trending data {str(e)}"
-    
+        for params in _recency_tiers(media_type, payload):
+            try:
+                response = await client.get(f'{DOMAIN_URL}/trending/{media_type}', params=params, timeout=30.0)
+                if response.status_code != 200:
+                    live_data = f"Backend endpoint returned status code: {response.status_code}"
+                    continue
+                body = response.json()
+            except Exception as e:
+                live_data = f"Failed to get trending data {str(e)}"
+                continue
+
+            # keep the best attempt so far; stop at the first tier that returns enough results
+            if len(body.get("items", [])) > len(items) or not items:
+                live_data, items = body.get("data", live_data), body.get("items", [])
+            if len(items) >= 5:
+                break
+
     return {
         "local_data": "Skipped local archive layer for trending data lookup.",
-        "live_data": live_data
+        "live_data": live_data,
+        "items": items,
     }
 
 def fetch_movie_info_node(state: AgentState) -> dict:
@@ -116,13 +148,16 @@ def fetch_movie_info_node(state: AgentState) -> dict:
     live_data = "Fetch data from live APIs"
     try:
         response = httpx.get(f'{DOMAIN_URL}/search-movie/{extracted_argument}',timeout=5.0)
-        live_data = response.json().get("data", "No movie data returned.")
+        body = response.json()
+        live_data = body.get("data", "No movie data returned.")
+        items = body.get("items", [])[:3]
     except Exception:
-        live_data = "Failed to get searched movie data from API"
+        live_data, items = "Failed to get searched movie data from API", []
 
     return {
         "local_data": local_data,
-        "live_data": live_data
+        "live_data": live_data,
+        "items": items,
     }
 
 def fetch_actor_info_node(state: AgentState) -> str:
@@ -149,16 +184,44 @@ def fetch_recommendation_node(state: AgentState) -> dict:
     
     try:
         response = httpx.get(f"{DOMAIN_URL}/recommendation/{anchor}", timeout=10.0)
-        live_data = response.json().get("data", "No similarity data found.")
+        body = response.json()
+        live_data = body.get("data", "No similarity data found.")
+        items = body.get("items", [])
     except Exception as e:
-        live_data = f"Failed to reach backend recommendations proxy: {str(e)}"
+        live_data, items = f"Failed to reach backend recommendations proxy: {str(e)}", []
         
     return {
+        "items": items,
         "live_data": live_data,
         "local_data": "Skipped archive layer for dynamic similarity calculation lookup."
     }
 
-def final_compute_node(state: AgentState) -> str:
+def _trending_intro(state: AgentState) -> str:
+    params = state.get("discover_params") or {}
+    sort_by = str(params.get("sort_by", "popularity.desc"))
+    kind = "TV shows" if state.get("media_type") == "tv" else "movies"
+    if sort_by.startswith("vote_average"):
+        return f"Here are the highest-rated {kind} I found:"
+    if sort_by.startswith("vote_count"):
+        return f"Here are the all-time most popular {kind}:"
+    return f"Here are the {kind} that are popular right now:"
+
+
+def final_compute_node(state: AgentState) -> dict:
+    items = state.get("items") or []
+
+    # Trending lists are rendered as cards by the frontend; the intro is templated, which
+    # skips an LLM round-trip (faster, cheaper) and can't refuse or mangle the list.
+    if state.get("intent") == Intent.TRENDING and items:
+        return {"final_response": _trending_intro(state)}
+
+    cards_note = ""
+    if items and state.get("intent") == Intent.RECOMMENDATION:
+        cards_note = (
+            "\n    The user's screen already shows a card for each title (poster, year, summary, Watch button). "
+            "Do NOT list the titles again; write 1-2 friendly sentences on why they fit."
+        )
+
     # Tell the model what the live data actually is. TMDB results carry no hint of the
     # filters the router applied (network, genre, language...), so without this the model
     # cannot tell that the list already answers "trending on Netflix" and refuses.
@@ -177,7 +240,7 @@ def final_compute_node(state: AgentState) -> str:
     The LIVE DATA below was fetched from TMDB using exactly these filters, sorted as requested, so treat it as
     the direct answer to the user's request (TMDB network id 213 = Netflix, 1024 = Amazon Prime Video;
     popularity.desc = currently trending/popular). Do not say the list is unrelated just because
-    the entries themselves do not mention the filter.
+    the entries themselves do not mention the filter.{cards_note}
 
     LOCAL ARCHIVE:
     {state.get('local_data')}

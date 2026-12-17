@@ -12,6 +12,30 @@ router = APIRouter()
 TMDB_API = settings.TMDB_API_KEY
 BASE_URL = "https://api.themoviedb.org/3"
 
+IMAGE_BASE = "https://image.tmdb.org/t/p/w342"
+
+def to_item(raw: dict, media_type: str | None = None) -> dict | None:
+    """Turn a raw TMDB movie/tv object into the compact card the frontend renders."""
+    media_type = media_type or raw.get("media_type")
+    if media_type not in ("movie", "tv") or not raw.get("id"):
+        return None
+    overview = raw.get("overview") or "No description available."
+    if len(overview) > 160:
+        overview = overview[:157].rstrip() + "..."
+    date = raw.get("release_date") or raw.get("first_air_date") or ""
+    return {
+        "id": raw["id"],
+        "media_type": media_type,
+        "title": raw.get("title") or raw.get("name") or "Unknown Title",
+        "year": date[:4] or None,
+        "overview": overview,
+        "poster": f"{IMAGE_BASE}{raw['poster_path']}" if raw.get("poster_path") else None,
+    }
+
+def to_items(results: list, media_type: str | None = None, limit: int = 10) -> list:
+    items = [to_item(r, media_type) for r in results]
+    return [i for i in items if i and i["poster"]][:limit]
+
 class ChatRequest(BaseModel):
     user_query: str
 
@@ -28,7 +52,9 @@ async def get_chat(payload: ChatRequest):
         return {
             "status":"success",
             "reponse":response.get('final_response'),
-            "intent": response.get('intent')
+            "response":response.get('final_response'),
+            "intent": response.get('intent'),
+            "items": response.get('items') or []
         }
     except Exception as e:
         raise HTTPException(500, f"Agent Invoke error: {str(e)}")
@@ -77,7 +103,11 @@ async def getTrending(media_type:str, request: Request):
         clean_payload = '\n'.join(trending_movie_block)
         print("T:-",clean_payload)
         
-        return {"status":"success","data": clean_payload}
+        return {
+            "status":"success",
+            "data": clean_payload,
+            "items": to_items(data['results'], media_type),
+        }
 
 @router.get("/search-movie/{movie_name}")
 async def search_movie(movie_name: str):
@@ -100,15 +130,19 @@ async def search_movie(movie_name: str):
                 if movie["media_type"] == "person":
                     known_for = ''
                     for content in movie['known_for']:
-                        known_for += f"Type: {content['media_type']}| Title: {content['title']}|Overview: {content['overview']}|Release date: {content['release_date']},"
+                        known_for += f"Type: {content.get('media_type')}| Title: {content.get('title') or content.get('name')}|Overview: {content.get('overview')}|Release date: {content.get('release_date') or content.get('first_air_date')},"
                     
                     person_data = f"Name: {movie['name']}| Profession: {movie['known_for_department']}| Known for: {known_for}"
                     search_block.append(person_data)
                 else:
-                    movie_summary = f"Title: {movie['title']}|Overview: {movie['overview']}|Release date: {movie['release_date']}"
+                    movie_summary = f"Title: {movie.get('title') or movie.get('name')}|Overview: {movie.get('overview')}|Release date: {movie.get('release_date') or movie.get('first_air_date')}"
                     search_block.append(movie_summary)
             
-            return {"status":"success","data": '\n\n'.join(search_block)}
+            return {
+                "status":"success",
+                "data": '\n\n'.join(search_block),
+                "items": to_items(data['results'][:5]),
+            }
 
         except HTTPException as e:
             raise HTTPException(status_code=e.status_code, detail="TMDB api error!")
@@ -159,4 +193,8 @@ async def get_similar_recommendations(title: str):
                 
             rec_block.append(f"- **{item_title}** ({item_date})\n  Why: Similar tone to {title}. Plot: {overview}")
             
-        return {"status": "success", "data": "\n".join(rec_block)}
+        return {
+            "status": "success",
+            "data": "\n".join(rec_block),
+            "items": to_items(rec_results, media_type, limit=5),
+        }
