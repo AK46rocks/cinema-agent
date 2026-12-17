@@ -25,6 +25,9 @@ class AgentState(TypedDict):
     local_data: Optional[str]
     live_data: Optional[str]
     final_response: Optional[str]
+    year: Optional[str]     # release year the user asked for, e.g. "2026"
+    limit: Optional[int]    # how many results the user asked for (default 5)
+    outro: Optional[str]    # closing sentence shown under the result list
     items: Optional[list]   # structured cards for the UI: id, media_type, title, year, overview, poster
 
 

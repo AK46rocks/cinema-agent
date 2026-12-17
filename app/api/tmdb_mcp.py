@@ -27,7 +27,8 @@ async def get_chat(payload: ChatRequest):
             "reponse":response.get('final_response'),
             "response":response.get('final_response'),
             "intent": response.get('intent'),
-            "items": response.get('items') or []
+            "items": response.get('items') or [],
+            "outro": response.get('outro')
         }
     except Exception as e:
         raise HTTPException(500, f"Agent Invoke error: {str(e)}")

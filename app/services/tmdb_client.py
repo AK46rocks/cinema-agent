@@ -35,8 +35,8 @@ def to_item(raw: dict, media_type: str | None = None) -> dict | None:
     if media_type not in ("movie", "tv") or not raw.get("id"):
         return None
     overview = raw.get("overview") or "No description available."
-    if len(overview) > 160:
-        overview = overview[:157].rstrip() + "..."
+    if len(overview) > 220:
+        overview = overview[:217].rstrip() + "..."
     release = raw.get("release_date") or raw.get("first_air_date") or ""
     return {
         "id": raw["id"],
@@ -60,7 +60,7 @@ def _short(text: str | None, limit: int) -> str:
 
 # ---------- the three operations the agent nodes need ----------
 
-async def fetch_trending(media_type: str, params: dict) -> dict:
+async def fetch_trending(media_type: str, params: dict, limit: int = 10) -> dict:
     data = await tmdb_get(f"/discover/{media_type}", ttl=TRENDING_TTL, **params)
     results = data.get("results", [])
 
@@ -68,9 +68,9 @@ async def fetch_trending(media_type: str, params: dict) -> dict:
     date_key = "release_date" if media_type == "movie" else "first_air_date"
     lines = [
         f"- **{r.get(title_key, 'Unknown Title')}** ({r.get(date_key, 'N/A')}) \n Plot: {_short(r.get('overview'), 140)}"
-        for r in results[:10]
+        for r in results[:limit]
     ]
-    return {"data": "\n".join(lines) or "No results found.", "items": to_items(results, media_type)}
+    return {"data": "\n".join(lines) or "No results found.", "items": to_items(results, media_type, limit)}
 
 
 async def search_titles(query: str) -> dict:
@@ -97,7 +97,7 @@ async def search_titles(query: str) -> dict:
     return {"data": "\n\n".join(blocks) or "No results found.", "items": to_items(results)}
 
 
-async def fetch_recommendations(title: str) -> dict:
+async def fetch_recommendations(title: str, limit: int = 5) -> dict:
     search = await tmdb_get("/search/multi", ttl=SEARCH_TTL, query=title)
     hits = [r for r in search.get("results", []) if r.get("media_type") in ("movie", "tv")]
     if not hits:
@@ -114,6 +114,6 @@ async def fetch_recommendations(title: str) -> dict:
     lines = [
         f"- **{r.get(title_key, 'Unknown Title')}** ({r.get(date_key, 'N/A')})\n"
         f"  Why: Similar tone to {title}. Plot: {_short(r.get('overview'), 120)}"
-        for r in recs[:5]
+        for r in recs[:limit]
     ]
-    return {"data": "\n".join(lines), "items": to_items(recs, media_type, limit=5)}
+    return {"data": "\n".join(lines), "items": to_items(recs, media_type, limit)}

@@ -1,6 +1,7 @@
 import asyncio
 import chromadb
 import json
+import re
 from datetime import date, timedelta
 from google import genai
 from google.genai import types
@@ -91,6 +92,32 @@ def fetch_analysis_node(state: AgentState) -> str:
         "live_data": "Bypassed live APIs for internal analytical processing."
     }
 
+DEFAULT_RESULTS, MAX_RESULTS = 5, 20   # TMDB returns 20 results per page
+
+_NUMBER_WORDS = {"three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+                 "twelve": 12, "fifteen": 15, "twenty": 20}
+_TITLE_WORDS = r"(?:movies?|films?|shows?|series|titles?|results?|dramas?|kdramas?|anime)"
+
+
+def _parse_request(query: str) -> tuple[str | None, int]:
+    """Pull the release year ("2026", "2010") and result count ("top 6", "10 movies") out of the user's text.
+
+    Done with regexes instead of asking the LLM: it's free, instant and never hallucinates a number.
+    """
+    q = query.lower()
+
+    year_match = re.search(r"\b(19[5-9]\d|20[0-4]\d)\b", q)
+    year = year_match.group(1) if year_match else None
+
+    limit = DEFAULT_RESULTS
+    count = re.search(rf"\btop\s+(\d{{1,2}}|{'|'.join(_NUMBER_WORDS)})\b", q) or \
+            re.search(rf"\b(\d{{1,2}}|{'|'.join(_NUMBER_WORDS)})\s+(?:\w+\s+){{0,2}}{_TITLE_WORDS}\b", q)
+    if count:
+        raw = count.group(1)
+        limit = int(raw) if raw.isdigit() else _NUMBER_WORDS[raw]
+    return year, max(1, min(limit, MAX_RESULTS))
+
+
 def _recency_tiers(media_type: str, payload: dict) -> list[dict]:
     """Param sets to try, freshest first, for "trending / popular right now" requests.
 
@@ -119,12 +146,21 @@ async def fetch_trending_movies_node(state: AgentState) -> dict:
     print("🔥 [Node: Trending Worker] Fetching live hot charts from TMDB...")
 
     media_type = state.get("media_type", "movie")
-    payload = state.get("discover_params") or {"sort_by": "popularity.desc"}
+    payload = dict(state.get("discover_params") or {"sort_by": "popularity.desc"})
+    year, limit = _parse_request(state.get("user_query", ""))
+
+    if year:
+        # An explicit year beats "recent": ask TMDB for exactly that release year
+        year_key = "primary_release_year" if media_type == "movie" else "first_air_date_year"
+        payload.setdefault(year_key, year)
+        tiers = [payload]
+    else:
+        tiers = _recency_tiers(media_type, payload)
 
     best = {"data": "No trending data returned.", "items": []}
-    for params in _recency_tiers(media_type, payload):
+    for params in tiers:
         try:
-            result = await fetch_trending(media_type, params)
+            result = await fetch_trending(media_type, params, limit)
         except Exception as e:
             if not best["items"]:
                 best["data"] = f"Failed to get trending data: {e}"
@@ -132,13 +168,15 @@ async def fetch_trending_movies_node(state: AgentState) -> dict:
         # keep the best attempt so far; stop at the first tier that returns enough results
         if len(result["items"]) > len(best["items"]) or not best["items"]:
             best = result
-        if len(best["items"]) >= 5:
+        if len(best["items"]) >= limit:
             break
 
     return {
         "local_data": "Skipped local archive layer for trending data lookup.",
         "live_data": best["data"],
         "items": best["items"],
+        "year": year,
+        "limit": limit,
     }
 
 
@@ -187,14 +225,16 @@ async def fetch_recommendation_node(state: AgentState) -> dict:
     anchor = state.get("extracted_argument")
     print(f"🧬 [Node: Recommendation Worker] Querying similarity pathways for anchor: '{anchor}'")
 
+    _, limit = _parse_request(state.get("user_query", ""))
     try:
-        result = await fetch_recommendations(anchor)
+        result = await fetch_recommendations(anchor, limit)
         live_data, items = result["data"], result["items"]
     except Exception as e:
         live_data, items = f"Failed to fetch recommendations: {e}", []
 
     return {
         "items": items,
+        "limit": limit,
         "live_data": live_data,
         "local_data": "Skipped archive layer for dynamic similarity calculation lookup.",
     }
@@ -204,11 +244,41 @@ def _trending_intro(state: AgentState) -> str:
     params = state.get("discover_params") or {}
     sort_by = str(params.get("sort_by", "popularity.desc"))
     kind = "TV shows" if state.get("media_type") == "tv" else "movies"
+    n = len(state.get("items") or [])
+    year = state.get("year")
+
+    if year:
+        return f"Here are the top {n} {kind} from {year}:"
     if sort_by.startswith("vote_average"):
-        return f"Here are the highest-rated {kind} I found:"
+        return f"Here are the top {n} highest-rated {kind}:"
     if sort_by.startswith("vote_count"):
-        return f"Here are the all-time most popular {kind}:"
-    return f"Here are the {kind} that are popular right now:"
+        return f"Here are the top {n} all-time most popular {kind}:"
+    return f"Here are the top {n} {kind} that are popular right now:"
+
+
+def _outro(state: AgentState) -> str:
+    """Closing note under the list, like ChatGPT/Claude add after a list answer."""
+    items = state.get("items") or []
+    asked = state.get("limit") or DEFAULT_RESULTS
+    kind = "TV shows" if state.get("media_type") == "tv" else "movies"
+    year = state.get("year")
+    params = state.get("discover_params") or {}
+    sort_by = str(params.get("sort_by", "popularity.desc"))
+
+    if state.get("intent") == Intent.RECOMMENDATION:
+        text = f"These were the top {len(items)} picks similar to your title, based on TMDB recommendations."
+    elif year:
+        text = f"These were the top {len(items)} {kind} from {year}, ranked by popularity on TMDB."
+    elif sort_by.startswith("vote_average"):
+        text = f"These were the highest-rated {kind}, ranked by TMDB user rating."
+    elif sort_by.startswith("vote_count"):
+        text = f"These were the all-time most popular {kind}, ranked by number of TMDB votes."
+    else:
+        text = f"These were the {kind} trending right now, ranked by current popularity on TMDB."
+
+    if len(items) < asked:
+        text += f" I could only find {len(items)} matching your request."
+    return text + " Tap **Watch** to open any title, or ask me for a different year, genre or number of results."
 
 
 def final_compute_node(state: AgentState) -> dict:
@@ -217,7 +287,7 @@ def final_compute_node(state: AgentState) -> dict:
     # Trending lists are rendered as cards by the frontend; the intro is templated, which
     # skips an LLM round-trip (faster, cheaper) and can't refuse or mangle the list.
     if state.get("intent") == Intent.TRENDING and items:
-        return {"final_response": _trending_intro(state)}
+        return {"final_response": _trending_intro(state), "outro": _outro(state)}
 
     cards_note = ""
     if items and state.get("intent") == Intent.RECOMMENDATION:
@@ -268,4 +338,5 @@ def final_compute_node(state: AgentState) -> dict:
         )
     )
 
-    return {"final_response": final_response.text}
+    outro = _outro(state) if items and state.get("intent") == Intent.RECOMMENDATION else None
+    return {"final_response": final_response.text, "outro": outro}
