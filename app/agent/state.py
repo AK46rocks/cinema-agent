@@ -28,6 +28,7 @@ class AgentState(TypedDict):
     year: Optional[str]     # release year the user asked for, e.g. "2026"
     limit: Optional[int]    # how many results the user asked for (default 5)
     outro: Optional[str]    # closing sentence shown under the result list
+    person: Optional[dict]  # set when the question is about a person: name, role (director/cast/writer), media filter
     items: Optional[list]   # structured cards for the UI: id, media_type, title, year, overview, poster
 
 

@@ -9,7 +9,7 @@ from app.core.config import settings
 from app.agent.state import RouterOutput, AgentState, Intent
 from app.constant.prompts import llm_instruction
 from app.core.cache import TTLCache
-from app.services.tmdb_client import fetch_trending, search_titles, fetch_recommendations
+from app.services.tmdb_client import fetch_trending, search_titles, fetch_recommendations, fetch_filmography
 
 chroma_client = chromadb.PersistentClient(path="./chroma_db_store")
 collection = chroma_client.get_collection('movie_collection')
@@ -180,9 +180,34 @@ async def fetch_trending_movies_node(state: AgentState) -> dict:
     }
 
 
+async def _person_lookup(state: AgentState) -> dict | None:
+    """If the question is about a person ("films Nolan directed", "Tom Hanks movies"), return their
+    real filmography as node output. None means "not a person question" -> use the normal title flow."""
+    _, limit = _parse_request(state.get("user_query", ""))
+    try:
+        result = await fetch_filmography(state.get("extracted_argument"), state.get("user_query", ""), limit)
+    except Exception as e:
+        print("person lookup failed:", e)
+        return None
+    if not result:
+        return None
+    return {
+        "local_data": "Skipped local archive: answering from the person's TMDB filmography.",
+        "live_data": result["data"],
+        "items": result["items"],
+        "person": result["person"],
+        "limit": limit,
+    }
+
+
 async def fetch_movie_info_node(state: AgentState) -> dict:
     query = state.get("extracted_argument")
     print("ARGUMENT_MOVIE_INFO:-", query)
+
+    # The router sometimes files "films directed by X" under MOVIE_INFO, so check for a person first
+    person_result = await _person_lookup(state)
+    if person_result:
+        return person_result
 
     def chroma_lookup() -> str:
         db_result = collection.query(query_texts=[query], n_results=2, include=["documents"])
@@ -208,6 +233,10 @@ async def fetch_movie_info_node(state: AgentState) -> dict:
 async def fetch_actor_info_node(state: AgentState) -> dict:
     query = state.get("extracted_argument")
     print("ARGUMENT_ACTOR_INFO:-", query)
+
+    person_result = await _person_lookup(state)
+    if person_result:
+        return person_result
 
     try:
         live_data = (await search_titles(query))["data"]
@@ -281,8 +310,31 @@ def _outro(state: AgentState) -> str:
     return text + " Tap **Watch** to open any title, or ask me for a different year, genre or number of results."
 
 
+def _person_intro(state: AgentState) -> str:
+    person, n = state["person"], len(state.get("items") or [])
+    kind = {"movie": "films", "tv": "TV shows"}.get(person.get("media"), "titles")
+    by = {"director": "directed by", "writer": "written by"}.get(person["role"], "starring")
+    return f"Here are the top {n} {kind} {by} {person['name']}:"
+
+
+def _person_outro(state: AgentState) -> str:
+    asked, n = state.get("limit") or DEFAULT_RESULTS, len(state.get("items") or [])
+    text = (
+        "These are ranked by TMDB's weighted audience rating: the average user score, adjusted for how many "
+        "people voted, so a title with a handful of votes can't outrank a widely loved one."
+    )
+    if n < asked:
+        text += f" I could only find {n} released titles that fit."
+    return text + " Tap **Watch** to open any title, or ask for a different number or role (e.g. \"top 10\", \"as an actor\")."
+
+
 def final_compute_node(state: AgentState) -> dict:
     items = state.get("items") or []
+
+    # Person questions: cards come from the person's real filmography, and the text is generated from
+    # that same list (templated), so the answer and the cards can never disagree.
+    if state.get("person") and items:
+        return {"final_response": _person_intro(state), "outro": _person_outro(state)}
 
     # Trending lists are rendered as cards by the frontend; the intro is templated, which
     # skips an LLM round-trip (faster, cheaper) and can't refuse or mangle the list.
