@@ -1,6 +1,7 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.api.tmdb_mcp import router as api_router
+from app.services.tmdb_client import client as tmdb_http_client
 
 app = FastAPI(title="CinemaVerse Intelligent Agent Engine Backend")
 
@@ -14,6 +15,10 @@ app.add_middleware(
 
 # Mount your proxy endpoints under the unified API tree
 app.include_router(api_router)
+
+@app.on_event("shutdown")
+async def close_http_client():
+    await tmdb_http_client.aclose()
 
 @app.get("/health")
 def health():

@@ -1,5 +1,5 @@
+import asyncio
 import chromadb
-import httpx
 import json
 from datetime import date, timedelta
 from google import genai
@@ -7,18 +7,27 @@ from google.genai import types
 from app.core.config import settings
 from app.agent.state import RouterOutput, AgentState, Intent
 from app.constant.prompts import llm_instruction
+from app.core.cache import TTLCache
+from app.services.tmdb_client import fetch_trending, search_titles, fetch_recommendations
 
 chroma_client = chromadb.PersistentClient(path="./chroma_db_store")
 collection = chroma_client.get_collection('movie_collection')
 
 llm_client = genai.Client(api_key=settings.GEMINI_API_KEY)
 
-DOMAIN_URL = 'http://127.0.0.1:8000'
 model="gemini-3.1-flash-lite"
+
+_router_cache = TTLCache(ttl=3600, maxsize=500)
 
 def router_node(state: AgentState) -> dict:
 
     user_query = state["user_query"]
+
+    cache_key = " ".join(user_query.lower().split())   # "Trending  Netflix" == "trending netflix"
+    cached = _router_cache.get(cache_key)
+    if cached is not None:
+        return dict(cached)
+
     prompt = f"USER_QUERY:{user_query}"
     system_instruction = llm_instruction
 
@@ -43,12 +52,14 @@ def router_node(state: AgentState) -> dict:
     print(f"🎯 Router Identified: {response.parsed.intent.value} | Decoded payload: {parsed_payload}")
 
 
-    return {
+    result = {
         "intent": response.parsed.intent.value,
         "extracted_argument":response.parsed.extracted_argument,
         "media_type": response.parsed.media_type,
         "discover_params": parsed_payload
     }
+    _router_cache.set(cache_key, result)
+    return result
 
 def fetch_analysis_node(state: AgentState) -> str:
     print("INside ANALYSIS")
@@ -110,91 +121,84 @@ async def fetch_trending_movies_node(state: AgentState) -> dict:
     media_type = state.get("media_type", "movie")
     payload = state.get("discover_params") or {"sort_by": "popularity.desc"}
 
-    live_data, items = "No trending data returned.", []
-    async with httpx.AsyncClient() as client:
-        for params in _recency_tiers(media_type, payload):
-            try:
-                response = await client.get(f'{DOMAIN_URL}/trending/{media_type}', params=params, timeout=30.0)
-                if response.status_code != 200:
-                    live_data = f"Backend endpoint returned status code: {response.status_code}"
-                    continue
-                body = response.json()
-            except Exception as e:
-                live_data = f"Failed to get trending data {str(e)}"
-                continue
-
-            # keep the best attempt so far; stop at the first tier that returns enough results
-            if len(body.get("items", [])) > len(items) or not items:
-                live_data, items = body.get("data", live_data), body.get("items", [])
-            if len(items) >= 5:
-                break
+    best = {"data": "No trending data returned.", "items": []}
+    for params in _recency_tiers(media_type, payload):
+        try:
+            result = await fetch_trending(media_type, params)
+        except Exception as e:
+            if not best["items"]:
+                best["data"] = f"Failed to get trending data: {e}"
+            continue
+        # keep the best attempt so far; stop at the first tier that returns enough results
+        if len(result["items"]) > len(best["items"]) or not best["items"]:
+            best = result
+        if len(best["items"]) >= 5:
+            break
 
     return {
         "local_data": "Skipped local archive layer for trending data lookup.",
-        "live_data": live_data,
-        "items": items,
+        "live_data": best["data"],
+        "items": best["items"],
     }
 
-def fetch_movie_info_node(state: AgentState) -> dict:
-    
-    extracted_argument = state.get('extracted_argument')
-    print("ARGUMENT_MOVIE_INFO:-", extracted_argument)
 
-    #Get data from ChromaDB
-    db_result = collection.query(query_texts=extracted_argument,n_results=2,include=['documents'])
-    local_data = db_result['documents'][0][0] if db_result['documents'][0] else "No local data found!"
-    print("LOCAL_DATA:-", local_data)
+async def fetch_movie_info_node(state: AgentState) -> dict:
+    query = state.get("extracted_argument")
+    print("ARGUMENT_MOVIE_INFO:-", query)
 
-    live_data = "Fetch data from live APIs"
-    try:
-        response = httpx.get(f'{DOMAIN_URL}/search-movie/{extracted_argument}',timeout=5.0)
-        body = response.json()
-        live_data = body.get("data", "No movie data returned.")
-        items = body.get("items", [])[:3]
-    except Exception:
+    def chroma_lookup() -> str:
+        db_result = collection.query(query_texts=[query], n_results=2, include=["documents"])
+        docs = db_result["documents"][0]
+        return docs[0] if docs else "No local data found!"
+
+    # ChromaDB (blocking, so run in a thread) and TMDB run at the same time
+    local_data, live = await asyncio.gather(
+        asyncio.to_thread(chroma_lookup),
+        search_titles(query),
+        return_exceptions=True,
+    )
+    if isinstance(local_data, Exception):
+        local_data = "No local data found!"
+    if isinstance(live, Exception):
         live_data, items = "Failed to get searched movie data from API", []
+    else:
+        live_data, items = live["data"], live["items"][:3]
 
-    return {
-        "local_data": local_data,
-        "live_data": live_data,
-        "items": items,
-    }
+    return {"local_data": local_data, "live_data": live_data, "items": items}
 
-def fetch_actor_info_node(state: AgentState) -> str:
-    extracted_argument = state.get('extracted_argument')
-    print("ARGUMENT_ACTOR_INFO:-", extracted_argument)
 
-    live_data = "Fetch data from live APIs"
+async def fetch_actor_info_node(state: AgentState) -> dict:
+    query = state.get("extracted_argument")
+    print("ARGUMENT_ACTOR_INFO:-", query)
+
     try:
-        response = httpx.get(f'{DOMAIN_URL}/search-movie/{extracted_argument}',timeout=5.0)
-        live_data = response.json().get("data", "No person data returned.")
+        live_data = (await search_titles(query))["data"]
     except Exception:
         live_data = "Failed to get searched person data"
-    
+
     return {
         "local_data": "Skipped local archive layer for actor data lookup.",
-        "live_data": live_data
+        "live_data": live_data,
+        "items": [],
     }
 
-def fetch_recommendation_node(state: AgentState) -> dict:
-    print(f"🧬 [Node: Recommendation Worker] Querying similarity pathways for anchor: '{state['extracted_argument']}'")
-    
+
+async def fetch_recommendation_node(state: AgentState) -> dict:
     anchor = state.get("extracted_argument")
-    live_data = "No recommendations returned."
-    
+    print(f"🧬 [Node: Recommendation Worker] Querying similarity pathways for anchor: '{anchor}'")
+
     try:
-        response = httpx.get(f"{DOMAIN_URL}/recommendation/{anchor}", timeout=10.0)
-        body = response.json()
-        live_data = body.get("data", "No similarity data found.")
-        items = body.get("items", [])
+        result = await fetch_recommendations(anchor)
+        live_data, items = result["data"], result["items"]
     except Exception as e:
-        live_data, items = f"Failed to reach backend recommendations proxy: {str(e)}", []
-        
+        live_data, items = f"Failed to fetch recommendations: {e}", []
+
     return {
         "items": items,
         "live_data": live_data,
-        "local_data": "Skipped archive layer for dynamic similarity calculation lookup."
+        "local_data": "Skipped archive layer for dynamic similarity calculation lookup.",
     }
+
 
 def _trending_intro(state: AgentState) -> str:
     params = state.get("discover_params") or {}
