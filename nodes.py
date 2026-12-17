@@ -16,9 +16,8 @@ llm_client = genai.Client(api_key=settings.GEMINI_API_KEY)
 DOMAIN_URL = 'http://127.0.0.1:8000'
 model="gemini-3.1-flash-lite"
 
-def router_node(state: AgentState) -> dict:
+def router_node(user_query: str) -> dict:
 
-    user_query = state["user_query"]
     prompt = f"USER_QUERY:{user_query}"
     system_instruction = llm_instruction
 

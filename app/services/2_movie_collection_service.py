@@ -1,9 +1,9 @@
 import chromadb
 import pandas as pd
 
-chroma_client = chromadb.PersistentClient()
+chroma_client = chromadb.PersistentClient(path="./chroma_db_store")
 
-collection = chroma_client.get_or_create_collection(name="movie_collection_2")
+collection = chroma_client.get_or_create_collection(name="movie_collection")
 
 if collection.count() == 0: 
 

@@ -2,7 +2,7 @@ from app.core.config import settings
 import chromadb
 from google import genai
 
-chroma_client = chromadb.PersistentClient()
+chroma_client = chromadb.PersistentClient(path="./chroma_db_store")
 collection = chroma_client.get_or_create_collection(name="movie_collection")
 
 client = genai.Client(
