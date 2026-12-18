@@ -1,4 +1,5 @@
-# AWS Lambda container image. The Lambda Web Adapter lets the unchanged FastAPI/uvicorn app run on Lambda.
+# AWS Lambda container image (TMDB + Gemini only, no ChromaDB). The Lambda Web Adapter lets the
+# unchanged FastAPI/uvicorn app run on Lambda.
 # Build:  docker buildx build --platform linux/amd64 --provenance=false -f Dockerfile.lambda -t cinema-agent .
 FROM python:3.11-slim
 
@@ -9,20 +10,14 @@ ENV PYTHONUNBUFFERED=1 \
     PORT=8080 \
     AWS_LWA_PORT=8080 \
     AWS_LWA_READINESS_CHECK_PATH=/health \
-    HOME=/opt/home \
-    CHROMA_PATH=/tmp/chroma_db_store
+    USE_CHROMA=0
 
 WORKDIR /app
 
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential \
-    && rm -rf /var/lib/apt/lists/*
+COPY requirements-lambda.txt .
+RUN pip install --no-cache-dir -r requirements-lambda.txt
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
-
-# Chroma's default embedding model is cached under $HOME; fetch it at build time (Lambda's disk is read-only at runtime)
-RUN mkdir -p /opt/home && python -c "from chromadb.utils.embedding_functions import DefaultEmbeddingFunction as D; D()(['warm up'])"
-
-COPY . .
+COPY main.py .
+COPY app ./app
 
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8080"]

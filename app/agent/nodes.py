@@ -1,5 +1,4 @@
 import asyncio
-import chromadb
 import json
 import os
 import re
@@ -13,15 +12,20 @@ from app.constant.prompts import llm_instruction
 from app.core.cache import TTLCache
 from app.services.tmdb_client import fetch_trending, search_titles, fetch_recommendations, fetch_filmography
 
-# Chroma (SQLite) needs a writable folder. On AWS Lambda only /tmp is writable, so there set
-# CHROMA_PATH=/tmp/chroma_db_store and the committed store is copied there once per cold start.
-_CHROMA_SRC = "./chroma_db_store"
-CHROMA_PATH = os.getenv("CHROMA_PATH", _CHROMA_SRC)
-if CHROMA_PATH != _CHROMA_SRC and not os.path.exists(CHROMA_PATH):
-    shutil.copytree(_CHROMA_SRC, CHROMA_PATH)
+# The local ChromaDB archive is optional: set USE_CHROMA=0 (as the Lambda image does) to answer
+# from TMDB only. It also falls back to TMDB-only if chromadb isn't installed or fails to load.
+collection = None
+if os.getenv("USE_CHROMA", "1") != "0":
+    try:
+        import chromadb
 
-chroma_client = chromadb.PersistentClient(path=CHROMA_PATH)
-collection = chroma_client.get_collection('movie_collection')
+        _CHROMA_SRC = "./chroma_db_store"
+        CHROMA_PATH = os.getenv("CHROMA_PATH", _CHROMA_SRC)  # must be writable (SQLite)
+        if CHROMA_PATH != _CHROMA_SRC and not os.path.exists(CHROMA_PATH):
+            shutil.copytree(_CHROMA_SRC, CHROMA_PATH)
+        collection = chromadb.PersistentClient(path=CHROMA_PATH).get_collection("movie_collection")
+    except Exception as e:
+        print("ChromaDB disabled, using TMDB only:", e)
 
 llm_client = genai.Client(api_key=settings.GEMINI_API_KEY)
 
@@ -219,6 +223,8 @@ async def fetch_movie_info_node(state: AgentState) -> dict:
         return person_result
 
     def chroma_lookup() -> str:
+        if collection is None:
+            return "No local data found!"
         db_result = collection.query(query_texts=[query], n_results=2, include=["documents"])
         docs = db_result["documents"][0]
         return docs[0] if docs else "No local data found!"
