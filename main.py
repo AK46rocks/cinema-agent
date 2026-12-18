@@ -1,3 +1,4 @@
+import os
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.api.tmdb_mcp import router as api_router
@@ -5,10 +6,16 @@ from app.services.tmdb_client import client as tmdb_http_client
 
 app = FastAPI(title="CinemaVerse Intelligent Agent Engine Backend")
 
-# Allow the React frontend (Vite dev server) to call this API
+# Origins allowed to call this API. Set ALLOWED_ORIGINS="https://your-site.web.app,https://your-site.firebaseapp.com"
+# (comma separated) in production; local dev origins are always allowed.
+ALLOWED_ORIGINS = ["http://localhost:3030", "http://127.0.0.1:3030"] + [
+    o.strip().rstrip("/") for o in os.getenv("ALLOWED_ORIGINS", "").split(",") if o.strip()
+]
+
+# Allow the React frontend to call this API
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3030", "http://127.0.0.1:3030"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
