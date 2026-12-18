@@ -1,7 +1,9 @@
 import asyncio
 import chromadb
 import json
+import os
 import re
+import shutil
 from datetime import date, timedelta
 from google import genai
 from google.genai import types
@@ -11,7 +13,14 @@ from app.constant.prompts import llm_instruction
 from app.core.cache import TTLCache
 from app.services.tmdb_client import fetch_trending, search_titles, fetch_recommendations, fetch_filmography
 
-chroma_client = chromadb.PersistentClient(path="./chroma_db_store")
+# Chroma (SQLite) needs a writable folder. On AWS Lambda only /tmp is writable, so there set
+# CHROMA_PATH=/tmp/chroma_db_store and the committed store is copied there once per cold start.
+_CHROMA_SRC = "./chroma_db_store"
+CHROMA_PATH = os.getenv("CHROMA_PATH", _CHROMA_SRC)
+if CHROMA_PATH != _CHROMA_SRC and not os.path.exists(CHROMA_PATH):
+    shutil.copytree(_CHROMA_SRC, CHROMA_PATH)
+
+chroma_client = chromadb.PersistentClient(path=CHROMA_PATH)
 collection = chroma_client.get_collection('movie_collection')
 
 llm_client = genai.Client(api_key=settings.GEMINI_API_KEY)
