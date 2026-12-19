@@ -5,3 +5,4 @@ langgraph
 google-genai
 pydantic
 httpx
+python-dateutil
